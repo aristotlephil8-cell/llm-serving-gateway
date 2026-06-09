@@ -1,0 +1,212 @@
+import asyncio
+import json
+import time
+import uuid
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+
+from python_mvp.metrics import MetricsStore
+from python_mvp.mock_backend import generate_tokens, supported_models
+from python_mvp.schemas import ChatCompletionRequest
+
+
+app = FastAPI(title="LLM Serving Gateway Python MVP")
+metrics = MetricsStore()
+
+
+@app.get("/health")
+async def health() -> dict[str, str | list[str]]:
+    return {"status": "ok", "supported_models": supported_models()}
+
+
+@app.get("/metrics")
+async def get_metrics() -> dict[str, float | int]:
+    return await metrics.snapshot()
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(chat_request: ChatCompletionRequest, request: Request):
+    if chat_request.stream:
+        await metrics.request_started(stream=True)
+        return StreamingResponse(
+            _stream_chat_completion(chat_request, request),
+            media_type="text/event-stream",
+        )
+
+    await metrics.request_started(stream=False)
+    request_start = time.perf_counter()
+    try:
+        output_tokens = [
+            token
+            async for token in generate_tokens(
+                chat_request.model,
+                chat_request.messages,
+                chat_request.max_tokens,
+            )
+        ]
+    except ValueError as exc:
+        await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    latency_ms = _elapsed_ms(request_start)
+    output_token_count = len(output_tokens)
+    single_request_tps = _tokens_per_second(output_token_count, latency_ms)
+    await metrics.finish_success(
+        latency_ms=latency_ms,
+        output_tokens=output_token_count,
+        tokens_per_second_single_request=single_request_tps,
+    )
+    completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
+    return {
+        "id": completion_id,
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": chat_request.model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "".join(output_tokens),
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": output_token_count,
+            "total_tokens": output_token_count,
+        },
+        "metrics": {
+            "total_latency_ms": latency_ms,
+            "output_tokens": output_token_count,
+            "tokens_per_second_single_request": single_request_tps,
+        },
+    }
+
+
+async def _stream_chat_completion(
+    chat_request: ChatCompletionRequest,
+    request: Request,
+):
+    completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
+    request_start = time.perf_counter()
+    output_tokens = 0
+    ttft_ms: float | None = None
+    tpot_ms_samples: list[float] = []
+    previous_token_time: float | None = None
+    finished = False
+
+    async def finish_cancelled_once() -> None:
+        nonlocal finished
+        if finished:
+            return
+        finished = True
+        latency_ms = _elapsed_ms(request_start)
+        await metrics.finish_cancelled(
+            latency_ms=latency_ms,
+            output_tokens=output_tokens,
+            tokens_per_second_single_request=_tokens_per_second(
+                output_tokens,
+                latency_ms,
+            ),
+            ttft_ms=ttft_ms,
+            tpot_ms_samples=tpot_ms_samples,
+        )
+
+    try:
+        async for token in generate_tokens(
+            chat_request.model,
+            chat_request.messages,
+            chat_request.max_tokens,
+        ):
+            if await request.is_disconnected():
+                await finish_cancelled_once()
+                return
+
+            now = time.perf_counter()
+            if output_tokens == 0:
+                ttft_ms = (now - request_start) * 1000
+            elif previous_token_time is not None:
+                tpot_ms_samples.append((now - previous_token_time) * 1000)
+            previous_token_time = now
+            output_tokens += 1
+
+            yield _sse_data(
+                {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": chat_request.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": token},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+
+        latency_ms = _elapsed_ms(request_start)
+        await metrics.finish_success(
+            latency_ms=latency_ms,
+            output_tokens=output_tokens,
+            tokens_per_second_single_request=_tokens_per_second(
+                output_tokens,
+                latency_ms,
+            ),
+            ttft_ms=ttft_ms,
+            tpot_ms_samples=tpot_ms_samples,
+        )
+        finished = True
+        yield _sse_data(
+            {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": chat_request.model,
+                "choices": [
+                    {"index": 0, "delta": {}, "finish_reason": "stop"}
+                ],
+            }
+        )
+        yield "data: [DONE]\n\n"
+    except asyncio.CancelledError:
+        await finish_cancelled_once()
+        raise
+    except ValueError as exc:
+        if not finished:
+            finished = True
+            await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
+        yield _sse_error(str(exc))
+        yield "data: [DONE]\n\n"
+    except Exception as exc:
+        if not finished:
+            finished = True
+            await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
+        yield _sse_error(str(exc))
+        yield "data: [DONE]\n\n"
+
+
+def _sse_data(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _sse_error(message: str) -> str:
+    payload = {"error": {"message": message, "type": "mock_backend_error"}}
+    return f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _elapsed_ms(start: float) -> float:
+    return (time.perf_counter() - start) * 1000
+
+
+def _tokens_per_second(output_tokens: int, latency_ms: float) -> float:
+    if output_tokens <= 0 or latency_ms <= 0:
+        return 0.0
+    return output_tokens / (latency_ms / 1000)

@@ -1,0 +1,16 @@
+{
+  "models": {
+    "mock-fast": {
+      "delay_ms_per_token": 20,
+      "purpose": "Fast mock token generator for MVP verification."
+    },
+    "mock-slow": {
+      "delay_ms_per_token": 100,
+      "purpose": "Slow mock token generator for visible SSE chunks."
+    },
+    "mock-error": {
+      "delay_ms_per_token": 50,
+      "purpose": "Random failure path for error metrics."
+    }
+  }
+}
