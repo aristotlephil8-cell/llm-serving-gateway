@@ -138,6 +138,22 @@ curl.exe http://127.0.0.1:8000/metrics
 }
 ```
 
+## 压测命令
+
+非流式基线：
+
+```powershell
+python benchmark/bench_non_stream.py --concurrency 8 --requests 100 --model mock-fast --max-tokens 32
+```
+
+流式基线：
+
+```powershell
+python benchmark/bench_stream.py --concurrency 8 --requests 100 --model mock-slow --max-tokens 32
+```
+
+结果会输出到终端，并写入 `benchmark/results/`。仓库不提交压测 JSON；没实际运行时，结果状态写“待运行”。
+
 ## 断连验证
 
 先启动一个长流式请求：

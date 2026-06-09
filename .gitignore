@@ -30,6 +30,8 @@ env/
 *.temp
 tmp/
 temp/
+benchmark/results/*.json
+!benchmark/results/.gitkeep
 
 # Editor and OS files
 .idea/
