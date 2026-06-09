@@ -1,0 +1,69 @@
+# 架构说明
+
+## 当前范围
+
+当前项目是 Python/FastAPI MVP。
+
+已实现：
+
+- Chat Completions 风格接口。
+- SSE 流式返回。
+- mock backend。
+- metrics。
+- AdmissionController。
+
+未实现：
+
+- 限流。
+- 超时。
+- ModelRouter。
+- C++/Muduo。
+
+## AdmissionController
+
+AdmissionController 做准入控制和背压。
+
+它解决的问题是：不要让 LLM 请求无限进入系统。LLM 请求可能持续很久，如果没有容量边界，等待请求会堆积，延迟会失控。
+
+当前有两个参数：
+
+- `max_concurrency`：同时真正处理的请求数。
+- `max_queue_size`：处理中请求 + 等待并发许可的请求总数。
+
+当总数超过 `max_queue_size` 时，直接返回 `503 Service Unavailable`：
+
+```json
+{"error":"queue_overloaded"}
+```
+
+## Python 实现
+
+Python 版本用 `asyncio.Semaphore(max_concurrency)` 做协作式并发限制。
+
+请求进入时：
+
+1. 先检查总容量。
+2. 未超过容量就进入等待集合。
+3. 等待 semaphore。
+4. 拿到许可后开始处理。
+5. 等待 semaphore 的时间记为 `queue_wait_ms`。
+6. 请求成功、失败或取消后释放许可。
+
+这不是线程池。它限制的是 async request handler 的并发执行。
+
+## 后续 C++ 设计
+
+后续如果做 C++/Muduo，WorkerPool 会是真实线程池。
+
+Python `Semaphore` 和 C++ `WorkerPool` 的语义相似：
+
+- 都限制同时处理的请求数。
+- 都需要有容量边界。
+- 都要在满载时拒绝新请求。
+
+但实现不同：
+
+- Python 依赖协程调度。
+- C++ WorkerPool 依赖线程和任务队列。
+
+当前阶段不实现 C++。

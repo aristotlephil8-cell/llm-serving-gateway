@@ -4,8 +4,13 @@ import time
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
+from python_mvp.admission import (
+    AdmissionSlot,
+    QueueOverloadedError,
+    load_admission_controller_from_env,
+)
 from python_mvp.metrics import MetricsStore
 from python_mvp.mock_backend import generate_tokens, supported_models
 from python_mvp.schemas import ChatCompletionRequest
@@ -13,6 +18,7 @@ from python_mvp.schemas import ChatCompletionRequest
 
 app = FastAPI(title="LLM Serving Gateway Python MVP")
 metrics = MetricsStore()
+admission = load_admission_controller_from_env()
 
 
 @app.get("/health")
@@ -22,15 +28,25 @@ async def health() -> dict[str, str | list[str]]:
 
 @app.get("/metrics")
 async def get_metrics() -> dict[str, float | int]:
-    return await metrics.snapshot()
+    snapshot = await metrics.snapshot()
+    snapshot.update(await admission.snapshot())
+    return snapshot
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(chat_request: ChatCompletionRequest, request: Request):
+    try:
+        admission_slot = await admission.acquire()
+    except QueueOverloadedError:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "queue_overloaded"},
+        )
+
     if chat_request.stream:
         await metrics.request_started(stream=True)
         return StreamingResponse(
-            _stream_chat_completion(chat_request, request),
+            _stream_chat_completion(chat_request, request, admission_slot),
             media_type="text/event-stream",
         )
 
@@ -45,53 +61,62 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
                 chat_request.max_tokens,
             )
         ]
+        latency_ms = _elapsed_ms(request_start)
+        output_token_count = len(output_tokens)
+        single_request_tps = _tokens_per_second(output_token_count, latency_ms)
+        await metrics.finish_success(
+            latency_ms=latency_ms,
+            output_tokens=output_token_count,
+            tokens_per_second_single_request=single_request_tps,
+        )
+        completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
+        return {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": chat_request.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "".join(output_tokens),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": output_token_count,
+                "total_tokens": output_token_count,
+            },
+            "metrics": {
+                "total_latency_ms": latency_ms,
+                "output_tokens": output_token_count,
+                "tokens_per_second_single_request": single_request_tps,
+            },
+        }
     except ValueError as exc:
         await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except asyncio.CancelledError:
+        await metrics.finish_cancelled(
+            latency_ms=_elapsed_ms(request_start),
+            output_tokens=0,
+            tokens_per_second_single_request=0.0,
+        )
+        raise
     except Exception as exc:
         await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    latency_ms = _elapsed_ms(request_start)
-    output_token_count = len(output_tokens)
-    single_request_tps = _tokens_per_second(output_token_count, latency_ms)
-    await metrics.finish_success(
-        latency_ms=latency_ms,
-        output_tokens=output_token_count,
-        tokens_per_second_single_request=single_request_tps,
-    )
-    completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
-    return {
-        "id": completion_id,
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": chat_request.model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "".join(output_tokens),
-                },
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": output_token_count,
-            "total_tokens": output_token_count,
-        },
-        "metrics": {
-            "total_latency_ms": latency_ms,
-            "output_tokens": output_token_count,
-            "tokens_per_second_single_request": single_request_tps,
-        },
-    }
+    finally:
+        await admission_slot.release()
 
 
 async def _stream_chat_completion(
     chat_request: ChatCompletionRequest,
     request: Request,
+    admission_slot: AdmissionSlot,
 ):
     completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
     request_start = time.perf_counter()
@@ -191,6 +216,8 @@ async def _stream_chat_completion(
             await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
         yield _sse_error(str(exc))
         yield "data: [DONE]\n\n"
+    finally:
+        await admission_slot.release()
 
 
 def _sse_data(payload: dict) -> str:

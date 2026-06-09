@@ -43,6 +43,7 @@
 - `TPOT`：从第 2 个 token 开始统计相邻 token 间隔；首 token 时间只算入 TTFT。
 - `tokens_per_second_single_request`：单个请求的输出 token 数 / 请求总耗时。
 - `tokens_per_second_service_aggregate`：服务启动以来输出 token 总数 / 服务运行时间。
+- `queue_wait_ms`：请求等待并发许可的时间。
 
 p99 使用最近 `10000` 个样本的有界窗口近似统计，样本不会无限增长。
 
@@ -58,6 +59,19 @@ pip install -r requirements.txt
 
 ```powershell
 python -m uvicorn python_mvp.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+AdmissionController 默认参数：
+
+- `LLM_GATEWAY_MAX_CONCURRENCY=8`
+- `LLM_GATEWAY_MAX_QUEUE_SIZE=64`
+
+小容量验证：
+
+```powershell
+$env:LLM_GATEWAY_MAX_CONCURRENCY="1"
+$env:LLM_GATEWAY_MAX_QUEUE_SIZE="2"
+python -m uvicorn python_mvp.main:app --host 127.0.0.1 --port 8000
 ```
 
 ## 健康检查
@@ -134,9 +148,44 @@ curl.exe http://127.0.0.1:8000/metrics
   "p99_tpot_ms": 105.0,
   "tokens_per_second_service_aggregate": 4.2,
   "tokens_per_second_single_request_avg": 31.0,
+  "queue_size": 0,
+  "queue_rejected_count": 0,
+  "queue_wait_ms_avg": 0.0,
+  "queue_wait_ms_p99": 0.0,
+  "max_concurrency": 8,
   "sample_window_size": 10000
 }
 ```
+
+## 准入控制验证
+
+用小容量启动服务：
+
+```powershell
+$env:LLM_GATEWAY_MAX_CONCURRENCY="1"
+$env:LLM_GATEWAY_MAX_QUEUE_SIZE="2"
+python -m uvicorn python_mvp.main:app --host 127.0.0.1 --port 8000
+```
+
+并发请求超过容量时，会返回：
+
+```json
+{"error":"queue_overloaded"}
+```
+
+再查看：
+
+```powershell
+curl.exe http://127.0.0.1:8000/metrics
+```
+
+重点看：
+
+- `queue_size`
+- `queue_rejected_count`
+- `queue_wait_ms_avg`
+- `queue_wait_ms_p99`
+- `max_concurrency`
 
 ## 压测命令
 
@@ -182,4 +231,5 @@ curl.exe http://127.0.0.1:8000/metrics
 - metrics 存在内存里，进程重启后清零。
 - 多 worker 下 metrics 不共享。
 - p99 是最近窗口近似值，不是全量历史。
-- RequestQueue、限流、超时和 C++/Muduo 都是后续阶段。
+- AdmissionController 是进程内准入控制，不是分布式队列。
+- 限流、超时、ModelRouter 和 C++/Muduo 都是后续阶段。
