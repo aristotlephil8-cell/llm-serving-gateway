@@ -16,12 +16,14 @@ from python_mvp.metrics import MetricsStore
 from python_mvp.mock_backend import generate_tokens, supported_models
 from python_mvp.rate_limiter import load_rate_limiter_from_env
 from python_mvp.schemas import ChatCompletionRequest
+from python_mvp.timeouts import load_timeout_config_from_env
 
 
 app = FastAPI(title="LLM Serving Gateway Python MVP")
 metrics = MetricsStore()
 rate_limiter = load_rate_limiter_from_env()
 admission = load_admission_controller_from_env()
+timeout_config = load_timeout_config_from_env()
 
 
 @app.get("/health")
@@ -48,7 +50,16 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
         )
 
     try:
-        admission_slot = await admission.acquire()
+        admission_slot = await asyncio.wait_for(
+            admission.acquire(),
+            timeout=timeout_config.queue_timeout_seconds,
+        )
+    except TimeoutError:
+        await metrics.queue_timeout()
+        return JSONResponse(
+            status_code=504,
+            content={"error": "queue_timeout"},
+        )
     except QueueOverloadedError:
         return JSONResponse(
             status_code=503,
@@ -58,21 +69,22 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
     if chat_request.stream:
         await metrics.request_started(stream=True)
         return StreamingResponse(
-            _stream_chat_completion(chat_request, request, admission_slot),
+            _stream_chat_completion(
+                chat_request,
+                request,
+                admission_slot,
+                timeout_config.stream_idle_timeout_seconds,
+            ),
             media_type="text/event-stream",
         )
 
     await metrics.request_started(stream=False)
     request_start = time.perf_counter()
     try:
-        output_tokens = [
-            token
-            async for token in generate_tokens(
-                chat_request.model,
-                chat_request.messages,
-                chat_request.max_tokens,
-            )
-        ]
+        output_tokens = await asyncio.wait_for(
+            _collect_tokens(chat_request),
+            timeout=timeout_config.backend_timeout_seconds,
+        )
         latency_ms = _elapsed_ms(request_start)
         output_token_count = len(output_tokens)
         single_request_tps = _tokens_per_second(output_token_count, latency_ms)
@@ -111,6 +123,12 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
     except ValueError as exc:
         await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TimeoutError:
+        await metrics.finish_backend_timeout(latency_ms=_elapsed_ms(request_start))
+        return JSONResponse(
+            status_code=504,
+            content={"error": "backend_timeout"},
+        )
     except asyncio.CancelledError:
         await metrics.finish_cancelled(
             latency_ms=_elapsed_ms(request_start),
@@ -129,6 +147,7 @@ async def _stream_chat_completion(
     chat_request: ChatCompletionRequest,
     request: Request,
     admission_slot: AdmissionSlot,
+    stream_idle_timeout_seconds: float,
 ):
     completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
     request_start = time.perf_counter()
@@ -156,11 +175,37 @@ async def _stream_chat_completion(
         )
 
     try:
-        async for token in generate_tokens(
+        token_stream = generate_tokens(
             chat_request.model,
             chat_request.messages,
             chat_request.max_tokens,
-        ):
+        )
+        while True:
+            try:
+                token = await asyncio.wait_for(
+                    anext(token_stream),
+                    timeout=stream_idle_timeout_seconds,
+                )
+            except StopAsyncIteration:
+                break
+            except TimeoutError:
+                if not finished:
+                    finished = True
+                    latency_ms = _elapsed_ms(request_start)
+                    await metrics.finish_stream_idle_timeout(
+                        latency_ms=latency_ms,
+                        output_tokens=output_tokens,
+                        tokens_per_second_single_request=_tokens_per_second(
+                            output_tokens,
+                            latency_ms,
+                        ),
+                        ttft_ms=ttft_ms,
+                        tpot_ms_samples=tpot_ms_samples,
+                    )
+                await token_stream.aclose()
+                yield _sse_error_event("stream_idle_timeout")
+                return
+
             if await request.is_disconnected():
                 await finish_cancelled_once()
                 return
@@ -239,6 +284,23 @@ def _sse_data(payload: dict) -> str:
 def _sse_error(message: str) -> str:
     payload = {"error": {"message": message, "type": "mock_backend_error"}}
     return f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _sse_error_event(error: str) -> str:
+    payload = {"error": error}
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return f"event: error\ndata: {data}\n\n"
+
+
+async def _collect_tokens(chat_request: ChatCompletionRequest) -> list[str]:
+    return [
+        token
+        async for token in generate_tokens(
+            chat_request.model,
+            chat_request.messages,
+            chat_request.max_tokens,
+        )
+    ]
 
 
 def _elapsed_ms(start: float) -> float:

@@ -12,10 +12,10 @@
 - metrics。
 - TokenBucket 限流。
 - AdmissionController。
+- timeout 控制。
 
 未实现：
 
-- 超时。
 - ModelRouter。
 - C++/Muduo。
 
@@ -24,7 +24,7 @@
 当前入口顺序固定为：
 
 ```text
-限流 -> 准入/并发许可 -> 后端调用
+限流 -> 准入/并发许可 -> 后端调用/超时
 ```
 
 含义：
@@ -32,10 +32,9 @@
 1. TokenBucket 先判断请求是否允许进入系统。
 2. 通过限流后，AdmissionController 再判断容量和并发许可。
 3. 通过准入后，才调用 mock backend。
+4. 后端调用受 timeout 控制。
 
 被限流的请求直接返回 429，不进入队列，也不占并发许可。
-
-当前还没有超时处理。
 
 ## TokenBucket
 
@@ -89,6 +88,23 @@ Python 版本用 `asyncio.Semaphore(max_concurrency)` 做协作式并发限制�
 6. 请求成功、失败或取消后释放许可。
 
 这不是线程池。它限制的是 async request handler 的并发执行。
+
+## Timeout
+
+当前有三类 timeout：
+
+- `queue_timeout_ms`：等待准入许可的最长时间。
+- `backend_timeout_ms`：`stream=false` 后端总耗时上限。
+- `stream_idle_timeout_ms`：`stream=true` 等待下一个 token 的最长空闲时间。
+
+非流式请求还没返回 HTTP body，超时后可以直接返回 `504 Gateway Timeout`。
+
+流式请求一旦开始返回 SSE，HTTP 状态码已经是 200，不能再改成 504。此时如果等待下一个 token 超时，只能发送 SSE error event：
+
+```text
+event: error
+data: {"error":"stream_idle_timeout"}
+```
 
 ## 后续 C++ 设计
 

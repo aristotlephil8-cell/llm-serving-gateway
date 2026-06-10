@@ -18,6 +18,9 @@ class MetricsStore:
         self._active_requests = 0
         self._cancelled_count = 0
         self._rate_limited_count = 0
+        self._queue_timeout_count = 0
+        self._backend_timeout_count = 0
+        self._stream_idle_timeout_count = 0
         self._stream_request_count = 0
         self._non_stream_request_count = 0
         self._tokens_total = 0
@@ -40,6 +43,35 @@ class MetricsStore:
     async def rate_limited(self) -> None:
         async with self._lock:
             self._rate_limited_count += 1
+
+    async def queue_timeout(self) -> None:
+        async with self._lock:
+            self._queue_timeout_count += 1
+
+    async def finish_backend_timeout(self, *, latency_ms: float) -> None:
+        async with self._lock:
+            self._backend_timeout_count += 1
+            self._active_requests = max(0, self._active_requests - 1)
+            self._latency_ms_samples.append(latency_ms)
+
+    async def finish_stream_idle_timeout(
+        self,
+        *,
+        latency_ms: float,
+        output_tokens: int,
+        tokens_per_second_single_request: float,
+        ttft_ms: float | None = None,
+        tpot_ms_samples: Iterable[float] = (),
+    ) -> None:
+        async with self._lock:
+            self._stream_idle_timeout_count += 1
+            self._finish_request_locked(
+                latency_ms=latency_ms,
+                output_tokens=output_tokens,
+                tokens_per_second_single_request=tokens_per_second_single_request,
+                ttft_ms=ttft_ms,
+                tpot_ms_samples=tpot_ms_samples,
+            )
 
     async def finish_success(
         self,
@@ -95,6 +127,9 @@ class MetricsStore:
                 "active_requests": self._active_requests,
                 "cancelled_count": self._cancelled_count,
                 "rate_limited_count": self._rate_limited_count,
+                "queue_timeout_count": self._queue_timeout_count,
+                "backend_timeout_count": self._backend_timeout_count,
+                "stream_idle_timeout_count": self._stream_idle_timeout_count,
                 "avg_latency_ms": _average(self._latency_ms_samples),
                 "p99_latency_ms": _percentile(self._latency_ms_samples, 0.99),
                 "stream_request_count": self._stream_request_count,
