@@ -3,150 +3,179 @@ import json
 import math
 import time
 import uuid
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from python_mvp.admission import (
-    AdmissionSlot,
-    QueueOverloadedError,
-    load_admission_controller_from_env,
-)
+from python_mvp.admission import AdmissionController, AdmissionSlot, QueueOverloadedError
+from python_mvp.config import GatewayConfig
 from python_mvp.metrics import MetricsStore
 from python_mvp.mock_backend import supported_models
 from python_mvp.model_router import ModelRouter
-from python_mvp.rate_limiter import load_rate_limiter_from_env
+from python_mvp.rate_limiter import TokenBucketRateLimiter
 from python_mvp.schemas import ChatCompletionRequest
-from python_mvp.timeouts import load_timeout_config_from_env
+from python_mvp.timeouts import TimeoutConfig
 
 
-app = FastAPI(title="LLM Serving Gateway Python MVP")
-metrics = MetricsStore()
-model_router = ModelRouter(metrics)
-rate_limiter = load_rate_limiter_from_env()
-admission = load_admission_controller_from_env()
-timeout_config = load_timeout_config_from_env()
+def create_app(config: GatewayConfig | None = None) -> FastAPI:
+    gateway_config = config or GatewayConfig.from_env()
+    app = FastAPI(title="LLM Serving Gateway Python MVP")
+
+    metrics = MetricsStore()
+    app.state.metrics = metrics
+    app.state.rate_limiter = TokenBucketRateLimiter(
+        capacity=gateway_config.rate_limit_capacity,
+        refill_rate_per_second=gateway_config.rate_limit_refill_rate_per_second,
+    )
+    app.state.admission = AdmissionController(
+        max_concurrency=gateway_config.max_concurrency,
+        max_queue_size=gateway_config.max_queue_size,
+    )
+    app.state.timeout_config = TimeoutConfig(
+        queue_timeout_ms=gateway_config.queue_timeout_ms,
+        backend_timeout_ms=gateway_config.backend_timeout_ms,
+        stream_idle_timeout_ms=gateway_config.stream_idle_timeout_ms,
+    )
+    app.state.model_router = ModelRouter(metrics)
+
+    @app.get("/health")
+    async def health() -> dict[str, str | list[str]]:
+        return {"status": "ok", "supported_models": supported_models()}
+
+    @app.get("/metrics")
+    async def get_metrics() -> dict[str, float | int]:
+        metrics_store: MetricsStore = app.state.metrics
+        admission: AdmissionController = app.state.admission
+        snapshot = await metrics_store.snapshot()
+        snapshot.update(await admission.snapshot())
+        return snapshot
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(chat_request: ChatCompletionRequest, request: Request):
+        metrics_store: MetricsStore = request.app.state.metrics
+        rate_limiter: TokenBucketRateLimiter = request.app.state.rate_limiter
+        admission: AdmissionController = request.app.state.admission
+        timeout_config: TimeoutConfig = request.app.state.timeout_config
+        model_router: ModelRouter = request.app.state.model_router
+        request_start = time.perf_counter()
+
+        if not await rate_limiter.allow():
+            retry_after = max(1, math.ceil(await rate_limiter.retry_after_seconds()))
+            await metrics_store.rate_limited()
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={"error": "rate_limited"},
+            )
+
+        try:
+            admission_slot = await asyncio.wait_for(
+                admission.acquire(),
+                timeout=timeout_config.queue_timeout_seconds,
+            )
+        except TimeoutError:
+            await metrics_store.queue_timeout()
+            return JSONResponse(
+                status_code=504,
+                content={"error": "queue_timeout"},
+            )
+        except QueueOverloadedError:
+            return JSONResponse(
+                status_code=503,
+                content={"error": "queue_overloaded"},
+            )
+
+        if chat_request.stream:
+            await metrics_store.request_started(stream=True)
+            return StreamingResponse(
+                _stream_chat_completion(
+                    chat_request,
+                    request,
+                    admission_slot,
+                    timeout_config.stream_idle_timeout_seconds,
+                    request_start,
+                    metrics_store,
+                    model_router,
+                ),
+                media_type="text/event-stream",
+            )
+
+        await metrics_store.request_started(stream=False)
+        try:
+            completion = await asyncio.wait_for(
+                model_router.collect_tokens(
+                    chat_request.model,
+                    chat_request.messages,
+                    chat_request.max_tokens,
+                ),
+                timeout=timeout_config.backend_timeout_seconds,
+            )
+            output_tokens = completion.tokens
+            latency_ms = _elapsed_ms(request_start)
+            output_token_count = len(output_tokens)
+            single_request_tps = _tokens_per_second(output_token_count, latency_ms)
+            await metrics_store.finish_success(
+                latency_ms=latency_ms,
+                output_tokens=output_token_count,
+                tokens_per_second_single_request=single_request_tps,
+            )
+            completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
+            return {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": completion.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "".join(output_tokens),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": output_token_count,
+                    "total_tokens": output_token_count,
+                },
+                "metrics": {
+                    "total_latency_ms": latency_ms,
+                    "output_tokens": output_token_count,
+                    "tokens_per_second_single_request": single_request_tps,
+                    "fallback_used": completion.fallback_used,
+                },
+            }
+        except ValueError as exc:
+            await metrics_store.finish_error(latency_ms=_elapsed_ms(request_start))
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError:
+            await metrics_store.finish_backend_timeout(
+                latency_ms=_elapsed_ms(request_start)
+            )
+            return JSONResponse(
+                status_code=504,
+                content={"error": "backend_timeout"},
+            )
+        except asyncio.CancelledError:
+            await metrics_store.finish_cancelled(
+                latency_ms=_elapsed_ms(request_start),
+                output_tokens=0,
+                tokens_per_second_single_request=0.0,
+            )
+            raise
+        except Exception as exc:
+            await metrics_store.finish_error(latency_ms=_elapsed_ms(request_start))
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            await admission_slot.release()
+
+    return app
 
 
-@app.get("/health")
-async def health() -> dict[str, str | list[str]]:
-    return {"status": "ok", "supported_models": supported_models()}
-
-
-@app.get("/metrics")
-async def get_metrics() -> dict[str, float | int]:
-    snapshot = await metrics.snapshot()
-    snapshot.update(await admission.snapshot())
-    return snapshot
-
-
-@app.post("/v1/chat/completions")
-async def chat_completions(chat_request: ChatCompletionRequest, request: Request):
-    request_start = time.perf_counter()
-
-    if not await rate_limiter.allow():
-        retry_after = max(1, math.ceil(await rate_limiter.retry_after_seconds()))
-        await metrics.rate_limited()
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(retry_after)},
-            content={"error": "rate_limited"},
-        )
-
-    try:
-        admission_slot = await asyncio.wait_for(
-            admission.acquire(),
-            timeout=timeout_config.queue_timeout_seconds,
-        )
-    except TimeoutError:
-        await metrics.queue_timeout()
-        return JSONResponse(
-            status_code=504,
-            content={"error": "queue_timeout"},
-        )
-    except QueueOverloadedError:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "queue_overloaded"},
-        )
-
-    if chat_request.stream:
-        await metrics.request_started(stream=True)
-        return StreamingResponse(
-            _stream_chat_completion(
-                chat_request,
-                request,
-                admission_slot,
-                timeout_config.stream_idle_timeout_seconds,
-                request_start,
-            ),
-            media_type="text/event-stream",
-        )
-
-    await metrics.request_started(stream=False)
-    try:
-        completion = await asyncio.wait_for(
-            _collect_tokens(chat_request),
-            timeout=timeout_config.backend_timeout_seconds,
-        )
-        output_tokens = completion.tokens
-        latency_ms = _elapsed_ms(request_start)
-        output_token_count = len(output_tokens)
-        single_request_tps = _tokens_per_second(output_token_count, latency_ms)
-        await metrics.finish_success(
-            latency_ms=latency_ms,
-            output_tokens=output_token_count,
-            tokens_per_second_single_request=single_request_tps,
-        )
-        completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
-        return {
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": completion.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "".join(output_tokens),
-                    },
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {
-                "prompt_tokens": 0,
-                "completion_tokens": output_token_count,
-                "total_tokens": output_token_count,
-            },
-            "metrics": {
-                "total_latency_ms": latency_ms,
-                "output_tokens": output_token_count,
-                "tokens_per_second_single_request": single_request_tps,
-                "fallback_used": completion.fallback_used,
-            },
-        }
-    except ValueError as exc:
-        await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except TimeoutError:
-        await metrics.finish_backend_timeout(latency_ms=_elapsed_ms(request_start))
-        return JSONResponse(
-            status_code=504,
-            content={"error": "backend_timeout"},
-        )
-    except asyncio.CancelledError:
-        await metrics.finish_cancelled(
-            latency_ms=_elapsed_ms(request_start),
-            output_tokens=0,
-            tokens_per_second_single_request=0.0,
-        )
-        raise
-    except Exception as exc:
-        await metrics.finish_error(latency_ms=_elapsed_ms(request_start))
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-    finally:
-        await admission_slot.release()
+app = create_app()
 
 
 async def _stream_chat_completion(
@@ -155,6 +184,8 @@ async def _stream_chat_completion(
     admission_slot: AdmissionSlot,
     stream_idle_timeout_seconds: float,
     request_start: float,
+    metrics: MetricsStore,
+    model_router: ModelRouter,
 ):
     completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
     output_tokens = 0
@@ -283,7 +314,7 @@ async def _stream_chat_completion(
         await admission_slot.release()
 
 
-def _sse_data(payload: dict) -> str:
+def _sse_data(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
@@ -296,14 +327,6 @@ def _sse_error_event(error: str) -> str:
     payload = {"error": error}
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return f"event: error\ndata: {data}\n\n"
-
-
-async def _collect_tokens(chat_request: ChatCompletionRequest):
-    return await model_router.collect_tokens(
-        chat_request.model,
-        chat_request.messages,
-        chat_request.max_tokens,
-    )
 
 
 def _elapsed_ms(start: float) -> float:
