@@ -42,6 +42,8 @@ async def get_metrics() -> dict[str, float | int]:
 
 @app.post("/v1/chat/completions")
 async def chat_completions(chat_request: ChatCompletionRequest, request: Request):
+    request_start = time.perf_counter()
+
     if not await rate_limiter.allow():
         retry_after = max(1, math.ceil(await rate_limiter.retry_after_seconds()))
         await metrics.rate_limited()
@@ -76,12 +78,12 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
                 request,
                 admission_slot,
                 timeout_config.stream_idle_timeout_seconds,
+                request_start,
             ),
             media_type="text/event-stream",
         )
 
     await metrics.request_started(stream=False)
-    request_start = time.perf_counter()
     try:
         completion = await asyncio.wait_for(
             _collect_tokens(chat_request),
@@ -152,9 +154,9 @@ async def _stream_chat_completion(
     request: Request,
     admission_slot: AdmissionSlot,
     stream_idle_timeout_seconds: float,
+    request_start: float,
 ):
     completion_id = f"chatcmpl-mock-{uuid.uuid4().hex}"
-    request_start = time.perf_counter()
     output_tokens = 0
     ttft_ms: float | None = None
     tpot_ms_samples: list[float] = []
