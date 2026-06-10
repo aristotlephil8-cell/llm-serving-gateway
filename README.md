@@ -45,12 +45,14 @@ mock 指标只反映 mock 生成器节奏，不代表真实模型推理性能。
 ├── docs/                   # 架构、压测、开发记录
 ├── python_mvp/             # FastAPI MVP
 │   ├── main.py
+│   ├── config.py
 │   ├── admission.py
 │   ├── rate_limiter.py
 │   ├── timeouts.py
 │   ├── model_router.py
 │   ├── metrics.py
 │   └── mock_backend.py
+├── tests/                  # pytest 自动化测试
 ├── requirements.txt
 └── README.md
 ```
@@ -160,6 +162,35 @@ event: error
 data: {"error":"stream_idle_timeout"}
 ```
 
+## 自动化测试
+
+运行测试：
+
+```powershell
+pytest
+```
+
+当前测试使用 `httpx.ASGITransport` 进程内调用 FastAPI app，不启动 uvicorn，也不占用端口。
+
+覆盖路径：
+
+- `/health`
+- `/metrics`
+- `stream=false` JSON 返回
+- `stream=true` SSE 返回
+- 429 rate limit
+- 503 queue overload
+- 504 backend timeout
+- SSE `stream_idle_timeout`
+- `mock-error` fallback
+- `active_requests` / `queue_size` 释放检查
+
+说明：
+
+- fallback 测试会固定 `mock-error` 的随机失败结果，避免测试随机失败。
+- timeout 测试会保留时间余量，避免 CI 环境调度抖动造成误判。
+- 真实客户端 `Ctrl+C` 断连仍建议用 curl 手工验证。
+
 ## 压测方法
 
 非流式基线：
@@ -255,7 +286,7 @@ curl.exe http://127.0.0.1:8000/metrics
 
 ## 后续计划
 
-- 补充更稳定的自动化验证脚本。
-- 增加配置文件加载，减少依赖环境变量。
+- 增加 GitHub Actions，自动运行 pytest。
+- 增加 LICENSE，明确开源使用边界。
 - 设计 C++/Muduo 版本的 WorkerPool 和网关链路文档。
 - 在明确需要时，再评估真实推理后端接入方式。
