@@ -170,6 +170,10 @@ fallback 只针对 mock 后端错误。以下情况不会触发 fallback：
 
 p99 使用 `collections.deque(maxlen=10000)` 保存最近样本，是近似统计，不是全量历史。
 
+`request_count` 只统计通过限流和准入、真正进入处理阶段的请求。被 TokenBucket 拒绝的 429、被 AdmissionController 拒绝的 503、以及 queue timeout 都有独立计数器，所以它不会等于所有入口请求的总和。
+
+`TTFT` 是服务端 handler 入口到第一个 stream token 准备发出的时间。它包含服务端排队等待和 mock 首 token 生成时间，不包含客户端到服务端的网络耗时。
+
 ## 客户端断连取消
 
 stream 生成时，每次 token 准备输出前调用：

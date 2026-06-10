@@ -18,7 +18,6 @@ class QueueOverloadedError(Exception):
 @dataclass
 class AdmissionSlot:
     controller: "AdmissionController"
-    queue_wait_ms: float
     _released: bool = False
 
     async def release(self) -> None:
@@ -60,7 +59,7 @@ class AdmissionController:
         queue_wait_ms = (time.perf_counter() - wait_start) * 1000
         async with self._lock:
             self._queue_wait_ms_samples.append(queue_wait_ms)
-        return AdmissionSlot(controller=self, queue_wait_ms=queue_wait_ms)
+        return AdmissionSlot(controller=self)
 
     async def release(self) -> None:
         self._semaphore.release()

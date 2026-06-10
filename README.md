@@ -234,7 +234,8 @@ curl.exe http://127.0.0.1:8000/metrics
 
 说明：
 
-- `TTFT`：请求进入 handler 到第一个 stream token 准备发出。
+- `request_count`：通过限流和准入、真正进入处理阶段的请求数。429、503、queue timeout 有各自的计数器，不合并进这个字段。
+- `TTFT`：服务端 handler 入口到第一个 stream token 准备发出；包含服务端排队等待，不包含客户端到服务端的网络耗时。
 - `TPOT`：从第 2 个 token 开始统计相邻 token 间隔，不包含首 token。
 - `tokens_per_second_single_request_avg`：单请求 tokens/s 的平均值。
 - `tokens_per_second_service_aggregate`：进程启动以来总输出 token 数 / 进程运行时间。
