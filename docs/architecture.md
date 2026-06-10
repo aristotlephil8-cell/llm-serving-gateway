@@ -10,14 +10,53 @@
 - SSE 流式返回。
 - mock backend。
 - metrics。
+- TokenBucket 限流。
 - AdmissionController。
 
 未实现：
 
-- 限流。
 - 超时。
 - ModelRouter。
 - C++/Muduo。
+
+## 入口顺序
+
+当前入口顺序固定为：
+
+```text
+限流 -> 准入/并发许可 -> 后端调用
+```
+
+含义：
+
+1. TokenBucket 先判断请求是否允许进入系统。
+2. 通过限流后，AdmissionController 再判断容量和并发许可。
+3. 通过准入后，才调用 mock backend。
+
+被限流的请求直接返回 429，不进入队列，也不占并发许可。
+
+当前还没有超时处理。
+
+## TokenBucket
+
+TokenBucket 做进程内限流。
+
+配置项：
+
+- `capacity`：桶容量。
+- `refill_rate_per_second`：每秒补充的 token 数。
+
+当前实现是惰性补充 token，不开后台定时器。
+
+每次请求到达时，先根据距离上次补充的时间计算应补 token，再判断是否还有 token 可用。
+
+如果没有 token，返回：
+
+```json
+{"error":"rate_limited"}
+```
+
+HTTP 状态码是 `429 Too Many Requests`，并带 `Retry-After` header。
 
 ## AdmissionController
 

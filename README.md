@@ -10,7 +10,7 @@
 - 不调用 OpenAI 或其他外部 API。
 - 不需要 GPU。
 - 不接 vLLM、Triton、TensorRT、CUDA、NCCL。
-- 不实现 RequestQueue、限流、超时、ModelRouter fallback。
+- 不实现超时、ModelRouter fallback。
 
 ## 已实现接口
 
@@ -44,6 +44,7 @@
 - `tokens_per_second_single_request`：单个请求的输出 token 数 / 请求总耗时。
 - `tokens_per_second_service_aggregate`：服务启动以来输出 token 总数 / 服务运行时间。
 - `queue_wait_ms`：请求等待并发许可的时间。
+- `rate_limited_count`：被 TokenBucket 拒绝的请求数。
 
 p99 使用最近 `10000` 个样本的有界窗口近似统计，样本不会无限增长。
 
@@ -65,6 +66,11 @@ AdmissionController 默认参数：
 
 - `LLM_GATEWAY_MAX_CONCURRENCY=8`
 - `LLM_GATEWAY_MAX_QUEUE_SIZE=64`
+
+TokenBucket 默认参数：
+
+- `LLM_GATEWAY_RATE_LIMIT_CAPACITY=100`
+- `LLM_GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SECOND=50`
 
 小容量验证：
 
@@ -142,6 +148,7 @@ curl.exe http://127.0.0.1:8000/metrics
   "error_count": 0,
   "active_requests": 0,
   "cancelled_count": 0,
+  "rate_limited_count": 0,
   "avg_ttft_ms": 100.0,
   "p99_ttft_ms": 100.0,
   "avg_tpot_ms": 100.0,
@@ -186,6 +193,48 @@ curl.exe http://127.0.0.1:8000/metrics
 - `queue_wait_ms_avg`
 - `queue_wait_ms_p99`
 - `max_concurrency`
+
+## 限流验证
+
+用小 TokenBucket 启动服务：
+
+```powershell
+$env:LLM_GATEWAY_RATE_LIMIT_CAPACITY="1"
+$env:LLM_GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SECOND="0.1"
+python -m uvicorn python_mvp.main:app --host 127.0.0.1 --port 8000
+```
+
+连续请求两次：
+
+```powershell
+curl.exe --% -i -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"mock-fast\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":false,\"max_tokens\":1}"
+curl.exe --% -i -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"mock-fast\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":false,\"max_tokens\":1}"
+```
+
+第二次预期返回：
+
+```text
+HTTP/1.1 429 Too Many Requests
+Retry-After: ...
+```
+
+body：
+
+```json
+{"error":"rate_limited"}
+```
+
+再查看：
+
+```powershell
+curl.exe http://127.0.0.1:8000/metrics
+```
+
+重点看：
+
+- `rate_limited_count`
+- `queue_size`
+- `active_requests`
 
 ## 压测命令
 
@@ -232,4 +281,5 @@ curl.exe http://127.0.0.1:8000/metrics
 - 多 worker 下 metrics 不共享。
 - p99 是最近窗口近似值，不是全量历史。
 - AdmissionController 是进程内准入控制，不是分布式队列。
-- 限流、超时、ModelRouter 和 C++/Muduo 都是后续阶段。
+- TokenBucket 是进程内限流，多 worker 不共享。
+- 超时、ModelRouter 和 C++/Muduo 都是后续阶段。

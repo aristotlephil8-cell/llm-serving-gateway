@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import time
 import uuid
 
@@ -13,11 +14,13 @@ from python_mvp.admission import (
 )
 from python_mvp.metrics import MetricsStore
 from python_mvp.mock_backend import generate_tokens, supported_models
+from python_mvp.rate_limiter import load_rate_limiter_from_env
 from python_mvp.schemas import ChatCompletionRequest
 
 
 app = FastAPI(title="LLM Serving Gateway Python MVP")
 metrics = MetricsStore()
+rate_limiter = load_rate_limiter_from_env()
 admission = load_admission_controller_from_env()
 
 
@@ -35,6 +38,15 @@ async def get_metrics() -> dict[str, float | int]:
 
 @app.post("/v1/chat/completions")
 async def chat_completions(chat_request: ChatCompletionRequest, request: Request):
+    if not await rate_limiter.allow():
+        retry_after = max(1, math.ceil(await rate_limiter.retry_after_seconds()))
+        await metrics.rate_limited()
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            content={"error": "rate_limited"},
+        )
+
     try:
         admission_slot = await admission.acquire()
     except QueueOverloadedError:

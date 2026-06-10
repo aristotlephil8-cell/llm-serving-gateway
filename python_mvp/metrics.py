@@ -17,6 +17,7 @@ class MetricsStore:
         self._error_count = 0
         self._active_requests = 0
         self._cancelled_count = 0
+        self._rate_limited_count = 0
         self._stream_request_count = 0
         self._non_stream_request_count = 0
         self._tokens_total = 0
@@ -35,6 +36,10 @@ class MetricsStore:
                 self._stream_request_count += 1
             else:
                 self._non_stream_request_count += 1
+
+    async def rate_limited(self) -> None:
+        async with self._lock:
+            self._rate_limited_count += 1
 
     async def finish_success(
         self,
@@ -89,6 +94,7 @@ class MetricsStore:
                 "error_count": self._error_count,
                 "active_requests": self._active_requests,
                 "cancelled_count": self._cancelled_count,
+                "rate_limited_count": self._rate_limited_count,
                 "avg_latency_ms": _average(self._latency_ms_samples),
                 "p99_latency_ms": _percentile(self._latency_ms_samples, 0.99),
                 "stream_request_count": self._stream_request_count,
