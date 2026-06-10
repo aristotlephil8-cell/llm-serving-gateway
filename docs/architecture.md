@@ -13,10 +13,10 @@
 - TokenBucket 限流。
 - AdmissionController。
 - timeout 控制。
+- ModelRouter。
 
 未实现：
 
-- ModelRouter。
 - C++/Muduo。
 
 ## 入口顺序
@@ -24,15 +24,16 @@
 当前入口顺序固定为：
 
 ```text
-限流 -> 准入/并发许可 -> 后端调用/超时
+限流 -> 准入/并发许可 -> ModelRouter -> 后端调用/超时
 ```
 
 含义：
 
 1. TokenBucket 先判断请求是否允许进入系统。
 2. 通过限流后，AdmissionController 再判断容量和并发许可。
-3. 通过准入后，才调用 mock backend。
-4. 后端调用受 timeout 控制。
+3. 通过准入后，进入 ModelRouter。
+4. ModelRouter 按 model 名称选择 mock backend。
+5. 后端调用受 timeout 控制。
 
 被限流的请求直接返回 429，不进入队列，也不占并发许可。
 
@@ -105,6 +106,36 @@ Python 版本用 `asyncio.Semaphore(max_concurrency)` 做协作式并发限制�
 event: error
 data: {"error":"stream_idle_timeout"}
 ```
+
+## ModelRouter
+
+ModelRouter 做最小模型路由。
+
+当前支持：
+
+- `mock-fast`
+- `mock-slow`
+- `mock-error`
+
+请求进入后，ModelRouter 按 `model` 字段选择对应 mock backend。
+
+当前 fallback 规则：
+
+```text
+mock-error -> mock-fast
+```
+
+只做一次 fallback，不会无限重试。
+
+fallback 只针对 mock 后端错误。
+
+这些情况不触发 fallback：
+
+- 429：TokenBucket 限流。
+- 503：AdmissionController 容量满。
+- 504：queue/backend/stream idle timeout。
+
+当前 fallback 不是熔断系统，也不是真实线上健康检查。
 
 ## 后续 C++ 设计
 

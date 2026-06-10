@@ -10,7 +10,6 @@
 - 不调用 OpenAI 或其他外部 API。
 - 不需要 GPU。
 - 不接 vLLM、Triton、TensorRT、CUDA、NCCL。
-- 不实现 ModelRouter fallback。
 
 ## 已实现接口
 
@@ -48,6 +47,9 @@
 - `queue_timeout_count`：等待准入许可超时的次数。
 - `backend_timeout_count`：非流式后端总耗时超时的次数。
 - `stream_idle_timeout_count`：流式输出等待下一个 token 超时的次数。
+- `route_request_count`：进入 ModelRouter 的请求数。
+- `route_error_count`：模型后端错误次数。
+- `route_failover_count`：fallback 次数。
 
 p99 使用最近 `10000` 个样本的有界窗口近似统计，样本不会无限增长。
 
@@ -161,6 +163,9 @@ curl.exe http://127.0.0.1:8000/metrics
   "queue_timeout_count": 0,
   "backend_timeout_count": 0,
   "stream_idle_timeout_count": 0,
+  "route_request_count": 2,
+  "route_error_count": 0,
+  "route_failover_count": 0,
   "avg_ttft_ms": 100.0,
   "p99_ttft_ms": 100.0,
   "avg_tpot_ms": 100.0,
@@ -295,6 +300,23 @@ event: error
 data: {"error":"stream_idle_timeout"}
 ```
 
+## ModelRouter 验证
+
+`mock-fast` 和 `mock-slow` 正常路由：
+
+```powershell
+curl.exe --% -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"mock-fast\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":false,\"max_tokens\":2}"
+curl.exe --% -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"mock-slow\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":false,\"max_tokens\":2}"
+```
+
+`mock-error` 失败时会尝试 fallback 到 `mock-fast`，只重试一次：
+
+```powershell
+curl.exe --% -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"mock-error\",\"messages\":[{\"role\":\"user\",\"content\":\"fallback\"}],\"stream\":false,\"max_tokens\":8}"
+```
+
+因为 `mock-error` 是随机失败，可能需要多请求几次才能看到 fallback。成功 fallback 时，响应里的 `model` 会变成 `mock-fast`，`metrics.fallback_used=true`，`route_failover_count` 增加。
+
 ## 压测命令
 
 非流式基线：
@@ -342,4 +364,5 @@ curl.exe http://127.0.0.1:8000/metrics
 - AdmissionController 是进程内准入控制，不是分布式队列。
 - TokenBucket 是进程内限流，多 worker 不共享。
 - timeout 是进程内控制，多 worker 不共享。
-- ModelRouter 和 C++/Muduo 都是后续阶段。
+- ModelRouter fallback 只针对 mock 后端错误，不是真实线上健康检查。
+- C++/Muduo 是后续阶段。

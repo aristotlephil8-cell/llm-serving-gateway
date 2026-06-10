@@ -21,6 +21,9 @@ class MetricsStore:
         self._queue_timeout_count = 0
         self._backend_timeout_count = 0
         self._stream_idle_timeout_count = 0
+        self._route_request_count = 0
+        self._route_error_count = 0
+        self._route_failover_count = 0
         self._stream_request_count = 0
         self._non_stream_request_count = 0
         self._tokens_total = 0
@@ -47,6 +50,18 @@ class MetricsStore:
     async def queue_timeout(self) -> None:
         async with self._lock:
             self._queue_timeout_count += 1
+
+    async def route_requested(self) -> None:
+        async with self._lock:
+            self._route_request_count += 1
+
+    async def route_error(self) -> None:
+        async with self._lock:
+            self._route_error_count += 1
+
+    async def route_failover(self) -> None:
+        async with self._lock:
+            self._route_failover_count += 1
 
     async def finish_backend_timeout(self, *, latency_ms: float) -> None:
         async with self._lock:
@@ -130,6 +145,9 @@ class MetricsStore:
                 "queue_timeout_count": self._queue_timeout_count,
                 "backend_timeout_count": self._backend_timeout_count,
                 "stream_idle_timeout_count": self._stream_idle_timeout_count,
+                "route_request_count": self._route_request_count,
+                "route_error_count": self._route_error_count,
+                "route_failover_count": self._route_failover_count,
                 "avg_latency_ms": _average(self._latency_ms_samples),
                 "p99_latency_ms": _percentile(self._latency_ms_samples, 0.99),
                 "stream_request_count": self._stream_request_count,

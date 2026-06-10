@@ -13,7 +13,8 @@ from python_mvp.admission import (
     load_admission_controller_from_env,
 )
 from python_mvp.metrics import MetricsStore
-from python_mvp.mock_backend import generate_tokens, supported_models
+from python_mvp.mock_backend import supported_models
+from python_mvp.model_router import ModelRouter
 from python_mvp.rate_limiter import load_rate_limiter_from_env
 from python_mvp.schemas import ChatCompletionRequest
 from python_mvp.timeouts import load_timeout_config_from_env
@@ -21,6 +22,7 @@ from python_mvp.timeouts import load_timeout_config_from_env
 
 app = FastAPI(title="LLM Serving Gateway Python MVP")
 metrics = MetricsStore()
+model_router = ModelRouter(metrics)
 rate_limiter = load_rate_limiter_from_env()
 admission = load_admission_controller_from_env()
 timeout_config = load_timeout_config_from_env()
@@ -81,10 +83,11 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
     await metrics.request_started(stream=False)
     request_start = time.perf_counter()
     try:
-        output_tokens = await asyncio.wait_for(
+        completion = await asyncio.wait_for(
             _collect_tokens(chat_request),
             timeout=timeout_config.backend_timeout_seconds,
         )
+        output_tokens = completion.tokens
         latency_ms = _elapsed_ms(request_start)
         output_token_count = len(output_tokens)
         single_request_tps = _tokens_per_second(output_token_count, latency_ms)
@@ -98,7 +101,7 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
             "id": completion_id,
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": chat_request.model,
+            "model": completion.model,
             "choices": [
                 {
                     "index": 0,
@@ -118,6 +121,7 @@ async def chat_completions(chat_request: ChatCompletionRequest, request: Request
                 "total_latency_ms": latency_ms,
                 "output_tokens": output_token_count,
                 "tokens_per_second_single_request": single_request_tps,
+                "fallback_used": completion.fallback_used,
             },
         }
     except ValueError as exc:
@@ -175,14 +179,14 @@ async def _stream_chat_completion(
         )
 
     try:
-        token_stream = generate_tokens(
+        token_stream = model_router.stream_tokens(
             chat_request.model,
             chat_request.messages,
             chat_request.max_tokens,
         )
         while True:
             try:
-                token = await asyncio.wait_for(
+                routed_token = await asyncio.wait_for(
                     anext(token_stream),
                     timeout=stream_idle_timeout_seconds,
                 )
@@ -223,11 +227,11 @@ async def _stream_chat_completion(
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": int(time.time()),
-                    "model": chat_request.model,
+                    "model": routed_token.model,
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {"content": token},
+                            "delta": {"content": routed_token.token},
                             "finish_reason": None,
                         }
                     ],
@@ -292,15 +296,12 @@ def _sse_error_event(error: str) -> str:
     return f"event: error\ndata: {data}\n\n"
 
 
-async def _collect_tokens(chat_request: ChatCompletionRequest) -> list[str]:
-    return [
-        token
-        async for token in generate_tokens(
-            chat_request.model,
-            chat_request.messages,
-            chat_request.max_tokens,
-        )
-    ]
+async def _collect_tokens(chat_request: ChatCompletionRequest):
+    return await model_router.collect_tokens(
+        chat_request.model,
+        chat_request.messages,
+        chat_request.max_tokens,
+    )
 
 
 def _elapsed_ms(start: float) -> float:
