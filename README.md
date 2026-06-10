@@ -1,5 +1,7 @@
 # LLM Serving Gateway
 
+[![Python tests](https://github.com/aristotlephil8-cell/llm-serving-gateway/actions/workflows/python-tests.yml/badge.svg)](https://github.com/aristotlephil8-cell/llm-serving-gateway/actions/workflows/python-tests.yml)
+
 ## 项目简介
 
 这是一个 Python/FastAPI 实现的 LLM Serving Gateway MVP。
@@ -286,7 +288,5 @@ curl.exe http://127.0.0.1:8000/metrics
 
 ## 后续计划
 
-- 增加 GitHub Actions，自动运行 pytest。
-- 增加 LICENSE，明确开源使用边界。
-- 设计 C++/Muduo 版本的 WorkerPool 和网关链路文档。
+- 落地 C++/Muduo 版本的 WorkerPool 和网关链路（目前只有设计文档）。
 - 在明确需要时，再评估真实推理后端接入方式。
