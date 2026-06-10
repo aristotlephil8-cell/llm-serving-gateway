@@ -1,56 +1,111 @@
 # 架构说明
 
-## 当前范围
+## 请求入口顺序
 
-当前项目是 Python/FastAPI MVP。
-
-已实现：
-
-- Chat Completions 风格接口。
-- SSE 流式返回。
-- mock backend。
-- metrics。
-- TokenBucket 限流。
-- AdmissionController。
-- timeout 控制。
-- ModelRouter。
-
-未实现：
-
-- C++/Muduo。
-
-## 入口顺序
-
-当前入口顺序固定为：
+`POST /v1/chat/completions` 的入口顺序固定为：
 
 ```text
-限流 -> 准入/并发许可 -> ModelRouter -> 后端调用/超时
+TokenBucket 限流 -> AdmissionController 准入/并发许可 -> ModelRouter -> mock backend / timeout
 ```
 
 含义：
 
-1. TokenBucket 先判断请求是否允许进入系统。
-2. 通过限流后，AdmissionController 再判断容量和并发许可。
-3. 通过准入后，进入 ModelRouter。
-4. ModelRouter 按 model 名称选择 mock backend。
-5. 后端调用受 timeout 控制。
+- 限流先执行。被限流的请求直接返回 `429`，不进入队列，也不占用并发许可。
+- 准入控制第二步执行。容量满时返回 `503`。
+- 通过准入后才会进入 ModelRouter。
+- backend 调用阶段才处理后端错误、fallback 和 timeout。
 
-被限流的请求直接返回 429，不进入队列，也不占并发许可。
+## stream=false 链路
+
+```text
+客户端
+-> FastAPI 路由
+-> Pydantic 校验请求体
+-> TokenBucket
+-> AdmissionController.acquire()
+-> ModelRouter.collect_tokens()
+-> mock backend 生成所有 token
+-> 组装完整 JSON
+-> 更新 metrics
+-> AdmissionSlot.release()
+-> 返回 HTTP JSON
+```
+
+`stream=false` 在后端完成前不会返回 body，所以 queue timeout 或 backend timeout 可以直接用 `504 Gateway Timeout` 表达。
+
+返回内容包括：
+
+- `choices`
+- `usage`
+- 本次请求的 `total_latency_ms`
+- `output_tokens`
+- `tokens_per_second_single_request`
+- `fallback_used`
+
+## stream=true SSE 链路
+
+```text
+客户端
+-> FastAPI 路由
+-> Pydantic 校验请求体
+-> TokenBucket
+-> AdmissionController.acquire()
+-> 返回 StreamingResponse
+-> ModelRouter.stream_tokens()
+-> mock backend 每生成一个 token 就 yield
+-> 包装成 SSE data chunk
+-> 正常结束时发送 data: [DONE]
+-> 更新 metrics
+-> AdmissionSlot.release()
+```
+
+SSE token chunk 示例：
+
+```text
+data: {"id":"chatcmpl-mock-...","object":"chat.completion.chunk","choices":[{"delta":{"content":"hello_1 "}}]}
+
+data: [DONE]
+```
+
+stream 一旦开始，HTTP 状态码已经是 `200`。后续如果发生 stream idle timeout，不能再改成 `504`，只能发送 SSE error event：
+
+```text
+event: error
+data: {"error":"stream_idle_timeout"}
+```
+
+## AdmissionController
+
+AdmissionController 做准入控制和背压。
+
+当前实现使用：
+
+- `asyncio.Semaphore(max_concurrency)` 控制同时处理的请求数。
+- `_queue_size` 统计“正在处理 + 正在等待并发许可”的请求数。
+- `max_queue_size` 控制总容量。
+
+当 `_queue_size >= max_queue_size` 时，直接返回：
+
+```json
+{"error":"queue_overloaded"}
+```
+
+HTTP 状态码是 `503 Service Unavailable`。
+
+`queue_wait_ms` 是请求通过容量检查后，等待 semaphore 许可的时间。这个指标可以看出请求是否已经开始排队。
 
 ## TokenBucket
 
-TokenBucket 做进程内限流。
+TokenBucket 做入口限流。
 
 配置项：
 
-- `capacity`：桶容量。
-- `refill_rate_per_second`：每秒补充的 token 数。
+- `LLM_GATEWAY_RATE_LIMIT_CAPACITY`
+- `LLM_GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SECOND`
 
-当前实现是惰性补充 token，不开后台定时器。
+当前实现是惰性补充令牌：不启动后台定时器，而是在每次 `allow()` 或 `retry_after_seconds()` 时，根据距离上次补充的时间计算应补令牌。
 
-每次请求到达时，先根据距离上次补充的时间计算应补 token，再判断是否还有 token 可用。
-
-如果没有 token，返回：
+被限流时返回：
 
 ```json
 {"error":"rate_limited"}
@@ -58,58 +113,23 @@ TokenBucket 做进程内限流。
 
 HTTP 状态码是 `429 Too Many Requests`，并带 `Retry-After` header。
 
-## AdmissionController
-
-AdmissionController 做准入控制和背压。
-
-它解决的问题是：不要让 LLM 请求无限进入系统。LLM 请求可能持续很久，如果没有容量边界，等待请求会堆积，延迟会失控。
-
-当前有两个参数：
-
-- `max_concurrency`：同时真正处理的请求数。
-- `max_queue_size`：处理中请求 + 等待并发许可的请求总数。
-
-当总数超过 `max_queue_size` 时，直接返回 `503 Service Unavailable`：
-
-```json
-{"error":"queue_overloaded"}
-```
-
-## Python 实现
-
-Python 版本用 `asyncio.Semaphore(max_concurrency)` 做协作式并发限制。
-
-请求进入时：
-
-1. 先检查总容量。
-2. 未超过容量就进入等待集合。
-3. 等待 semaphore。
-4. 拿到许可后开始处理。
-5. 等待 semaphore 的时间记为 `queue_wait_ms`。
-6. 请求成功、失败或取消后释放许可。
-
-这不是线程池。它限制的是 async request handler 的并发执行。
-
 ## Timeout
 
 当前有三类 timeout：
 
-- `queue_timeout_ms`：等待准入许可的最长时间。
-- `backend_timeout_ms`：`stream=false` 后端总耗时上限。
-- `stream_idle_timeout_ms`：`stream=true` 等待下一个 token 的最长空闲时间。
+- `queue_timeout_ms`：等待准入许可超时。
+- `backend_timeout_ms`：`stream=false` 后端总耗时超时。
+- `stream_idle_timeout_ms`：`stream=true` 等待下一个 token 超时。
 
-非流式请求还没返回 HTTP body，超时后可以直接返回 `504 Gateway Timeout`。
+处理方式：
 
-流式请求一旦开始返回 SSE，HTTP 状态码已经是 200，不能再改成 504。此时如果等待下一个 token 超时，只能发送 SSE error event：
+- queue timeout：返回 `504`，body 为 `{"error":"queue_timeout"}`。
+- backend timeout：返回 `504`，body 为 `{"error":"backend_timeout"}`。
+- stream idle timeout：返回 SSE error event，body 数据为 `{"error":"stream_idle_timeout"}`。
 
-```text
-event: error
-data: {"error":"stream_idle_timeout"}
-```
+## ModelRouter fallback
 
-## ModelRouter
-
-ModelRouter 做最小模型路由。
+ModelRouter 按请求里的 `model` 字段选择 mock backend。
 
 当前支持：
 
@@ -117,39 +137,66 @@ ModelRouter 做最小模型路由。
 - `mock-slow`
 - `mock-error`
 
-请求进入后，ModelRouter 按 `model` 字段选择对应 mock backend。
-
-当前 fallback 规则：
+fallback 规则：
 
 ```text
 mock-error -> mock-fast
 ```
 
-只做一次 fallback，不会无限重试。
+只做一次 fallback，不做无限重试。
 
-fallback 只针对 mock 后端错误。
+fallback 只针对 mock 后端错误。以下情况不会触发 fallback：
 
-这些情况不触发 fallback：
-
-- 429：TokenBucket 限流。
-- 503：AdmissionController 容量满。
-- 504：queue/backend/stream idle timeout。
+- `429`：入口限流。
+- `503`：准入容量满。
+- `504`：queue/backend/stream timeout。
 
 当前 fallback 不是熔断系统，也不是真实线上健康检查。
 
-## 后续 C++ 设计
+## Metrics
 
-后续如果做 C++/Muduo，WorkerPool 会是真实线程池。
+`/metrics` 暴露进程内指标。
 
-Python `Semaphore` 和 C++ `WorkerPool` 的语义相似：
+主要指标：
 
-- 都限制同时处理的请求数。
-- 都需要有容量边界。
-- 都要在满载时拒绝新请求。
+- 请求数：`request_count`、`success_count`、`error_count`
+- 当前状态：`active_requests`、`queue_size`
+- 取消：`cancelled_count`
+- 限流和准入：`rate_limited_count`、`queue_rejected_count`、`queue_wait_ms_avg`、`queue_wait_ms_p99`
+- timeout：`queue_timeout_count`、`backend_timeout_count`、`stream_idle_timeout_count`
+- 路由：`route_request_count`、`route_error_count`、`route_failover_count`
+- 流式指标：`avg_ttft_ms`、`p99_ttft_ms`、`avg_tpot_ms`、`p99_tpot_ms`
+- 吞吐：`tokens_total`、`tokens_per_second_service_aggregate`、`tokens_per_second_single_request_avg`
 
-但实现不同：
+p99 使用 `collections.deque(maxlen=10000)` 保存最近样本，是近似统计，不是全量历史。
 
-- Python 依赖协程调度。
-- C++ WorkerPool 依赖线程和任务队列。
+## 客户端断连取消
 
-当前阶段不实现 C++。
+stream 生成时，每次 token 准备输出前调用：
+
+```python
+await request.is_disconnected()
+```
+
+如果客户端已经断开，服务端会：
+
+- 停止继续 yield token。
+- 记录 `cancelled_count`。
+- 更新本次请求已经产生的 token 数。
+- 释放 AdmissionSlot。
+- 让 `active_requests` 回到正确值。
+
+另外代码捕获 `asyncio.CancelledError`，用于处理框架层取消。
+
+当前 mock backend 是 async generator。停止消费或 `aclose()` 后，不会继续生成后续 token。真实模型接入时，还需要确认下游 SDK 或推理引擎支持取消。
+
+## Python Semaphore 和 C++ WorkerPool
+
+当前 Python 版本使用 `asyncio.Semaphore`，限制的是协程层面的并发处理数量。
+
+后续如果设计 C++/Muduo 版本，WorkerPool 会是真实线程池或任务池。两者语义相近，都是限制系统同时处理的请求量；实现不同：
+
+- Python Semaphore：协作式调度，适合 MVP。
+- C++ WorkerPool：线程和任务队列，需要考虑锁、队列、线程退出和任务取消。
+
+当前仓库没有实现 C++/Muduo。
